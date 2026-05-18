@@ -4,6 +4,9 @@
   "version": "0.3.0",
   "type": "module",
   "description": "LAFENICE — AI avatar onboarding with real OpenAI generation.",
+  "engines": {
+    "node": "20.x"
+  },
   "scripts": {
     "dev": "vite --host",
     "build": "vite build",

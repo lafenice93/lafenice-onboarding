@@ -11,6 +11,7 @@ pnpm-lock.yaml
 # Build
 dist/
 build/
+.vercel/
 *.tsbuildinfo
 
 # IDE
