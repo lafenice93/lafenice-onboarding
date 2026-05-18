@@ -17,24 +17,42 @@
  * Docs: https://platform.openai.com/docs/api-reference/images
  */
 
-const PROMPT = [
-  'A serene, cinematic AI beauty avatar inspired by the reference selfie.',
-  'Strictly preserve the SAME face shape, eye spacing, lip shape, hairline, and skin tone.',
-  'Refined porcelain skin with subtle inner glow, soft glossy lips,',
-  'feathered brows, gentle catchlight in the eyes, neutral expression,',
-  'editorial fashion lighting from upper-front 30°, soft warm key + cool cyan rim.',
-  'Background: champagne-cream atmospheric haze with faint mint-cyan circuit motifs,',
-  'subtle gold halo behind the head. Luxury biotech aesthetic.',
-  'Photorealistic, 35mm portrait, shallow depth of field, no makeup-app filter look,',
-  'no over-smoothing, preserve real skin texture.',
-  'Frame: head and shoulders, centered, looking softly forward.',
-].join(' ');
+const PROMPT = `Transform this person into a high-end beauty avatar in the LAFENICE/EVE aesthetic, preserving 70-80% of their original facial identity.
+
+PRESERVE (must remain recognizable):
+- Exact face shape and bone structure
+- Eye size, shape, spacing, and natural color
+- Eyebrow shape and arch
+- Nose shape and proportions
+- Lip shape and natural fullness
+- Skin tone (warm or cool undertone)
+- Hair color and general style
+- Distinguishing features
+
+ENHANCE (beauty refinement):
+- Skin: poreless, luminous, dewy finish like K-beauty glass skin
+- Eyes: bright, well-defined, subtle natural makeup with soft eyeliner
+- Lips: hydrated with natural pink or coral tint
+- Hair: silky, perfectly styled, professional salon finish
+- Overall: gentle airbrushing while keeping identity clear
+
+STYLE:
+- Photorealistic, NOT cartoon or illustration
+- High-end beauty campaign quality (think Vogue Korea, Sulwhasoo, La Mer)
+- Soft warm lighting with subtle golden/champagne glow
+- Clean elegant background (cream, warm beige, or soft champagne)
+- Head and shoulders portrait composition
+- Neutral expression with subtle confidence
+- Minimal jewelry (delicate pearl earring or none)
+- Premium, sophisticated, refined feeling
+- The result should look like an elevated mirror of the person - clearly them, but at their most beautiful and composed`;
 
 const MODEL   = process.env.OPENAI_IMAGE_MODEL || 'gpt-image-1';
 const SIZE    = process.env.OPENAI_IMAGE_SIZE  || '1024x1024';
 const QUALITY = 'high';
 
 export default async function handler(req, res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST,OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   if (req.method === 'OPTIONS') return res.status(200).end();
@@ -42,14 +60,19 @@ export default async function handler(req, res) {
 
   try {
     const requestId = req.headers['x-vercel-id'] || req.headers['x-request-id'] || 'local';
-    const { photo, identityLock = 0.75 } = req.body || {};
-    if (!photo || typeof photo !== 'string' || !photo.startsWith('data:image')) {
+    const { photo, imageBase64, identityLock = 0.75 } = req.body || {};
+    const sourceImage = photo || imageBase64;
+    if (!sourceImage || typeof sourceImage !== 'string') {
       console.error('[generate-avatar] invalid request body', {
         requestId,
         hasPhoto: Boolean(photo),
-        photoType: typeof photo,
+        hasImageBase64: Boolean(imageBase64),
+        sourceType: typeof sourceImage,
       });
-      return res.status(400).json({ error: 'Missing or invalid `photo` (expected dataURL).' });
+      return res.status(400).json({
+        error: 'Missing image input.',
+        detail: 'Request body must contain `photo` or `imageBase64` as a data URL or base64 string.',
+      });
     }
 
     const apiKey = getOpenAiApiKey();
@@ -61,22 +84,55 @@ export default async function handler(req, res) {
         availableOpenAiEnvKeys: Object.keys(process.env).filter((key) => key.includes('OPENAI')),
       });
       return res.status(500).json({
-        error: 'OPENAI_API_KEY is not configured on the server.',
-        detail: 'Vercel Serverless Function could not read process.env.OPENAI_API_KEY. Check the variable name, deployment environment scope, and redeploy.',
+        error: 'OPENAI_API_KEY not configured',
+        detail: 'Vercel Serverless Function could not read process.env.OPENAI_API_KEY. Check that the variable name is exactly OPENAI_API_KEY, the Production scope is enabled, and the project was redeployed after setting it.',
+        diagnostic: {
+          hasKey: false,
+          vercelEnv: process.env.VERCEL_ENV || 'unknown',
+          availableEnvKeys: Object.keys(process.env).filter(
+            (key) => key.includes('OPENAI') || key.includes('API')
+          ),
+        },
+      });
+    }
+
+    if (!apiKey.startsWith('sk-')) {
+      console.error('[generate-avatar] invalid OPENAI_API_KEY format', {
+        requestId,
+        keyPrefix: apiKey.slice(0, 5),
+      });
+      return res.status(500).json({
+        error: 'OPENAI_API_KEY format invalid',
+        detail: `The key should start with "sk-" or "sk-proj-". Got: ${apiKey.slice(0, 5)}...`,
       });
     }
 
     const identityStrength = clamp01(identityLock);
+    const { buffer, mimeType } = decodeImageInput(sourceImage);
+    if (buffer.length < 1000) {
+      return res.status(400).json({
+        error: 'Image too small',
+        detail: `Image buffer is only ${buffer.length} bytes, expected at least 1KB.`,
+      });
+    }
+    if (buffer.length > 4 * 1024 * 1024) {
+      return res.status(400).json({
+        error: 'Image too large',
+        detail: `Image is ${(buffer.length / 1024 / 1024).toFixed(2)}MB, OpenAI image edit limit is 4MB.`,
+      });
+    }
+
     console.info('[generate-avatar] starting OpenAI image edit', {
       requestId,
       model: MODEL,
       size: SIZE,
       hasApiKey: true,
       apiKeyLength: apiKey.length,
-      photoMimeType: getDataUrlMimeType(photo),
+      apiKeyType: apiKey.startsWith('sk-proj-') ? 'project' : 'user',
+      photoMimeType: mimeType,
+      imageBytes: buffer.length,
     });
 
-    const { buffer, mimeType } = decodeDataUrl(photo);
     const filename = `selfie.${(mimeType.split('/')[1] || 'jpg').replace('jpeg', 'jpg')}`;
     const fileBlob = new Blob([buffer], { type: mimeType });
 
@@ -94,9 +150,9 @@ export default async function handler(req, res) {
       body: form,
     });
 
+    const payload = await readJsonResponse(openaiRes);
     if (!openaiRes.ok) {
-      const errText = await openaiRes.text();
-      const detail = openAiErrorMessage(errText);
+      const detail = openAiErrorMessage(payload);
       console.error('[openai] image edit failed', {
         requestId,
         status: openaiRes.status,
@@ -105,15 +161,17 @@ export default async function handler(req, res) {
         model: MODEL,
         size: SIZE,
         detail,
+        rawError: payload?.error,
       });
-      return res.status(502).json({
+      return res.status(openaiRes.status).json({
         error: 'OpenAI avatar generation failed.',
         detail,
+        code: payload?.error?.code,
+        type: payload?.error?.type,
       });
     }
 
-    const payload = await openaiRes.json();
-    const imageDataUrl = imageFromOpenAiPayload(payload);
+    const imageDataUrl = await imageFromOpenAiPayload(payload);
     if (!imageDataUrl) {
       console.error('[openai] image edit returned no image', {
         requestId,
@@ -131,9 +189,13 @@ export default async function handler(req, res) {
     });
 
     return res.status(200).json({
+      success: true,
       imageDataUrl,
+      image: imageDataUrl,
       identityScore: clamp01(identityStrength + 0.05),
       prompt: PROMPT,
+      model: MODEL,
+      timestamp: new Date().toISOString(),
     });
   } catch (err) {
     console.error('[generate-avatar] fatal', {
@@ -151,30 +213,57 @@ function getOpenAiApiKey() {
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
 }
-function getDataUrlMimeType(dataUrl) {
-  return /^data:([^;]+);base64,/.exec(dataUrl)?.[1] || 'unknown';
+function decodeImageInput(input) {
+  if (input.startsWith('data:')) {
+    const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/.exec(input);
+    if (!match) throw new Error('Invalid data URL format');
+    return { mimeType: match[1], buffer: Buffer.from(match[2], 'base64') };
+  }
+  return { mimeType: 'image/png', buffer: Buffer.from(input, 'base64') };
 }
-function decodeDataUrl(dataUrl) {
-  const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/.exec(dataUrl);
-  if (!match) throw new Error('Invalid data URL');
-  return { mimeType: match[1], buffer: Buffer.from(match[2], 'base64') };
-}
-function imageFromOpenAiPayload(payload) {
+async function imageFromOpenAiPayload(payload) {
   const item = payload?.data?.[0];
   if (item?.b64_json) return `data:image/png;base64,${item.b64_json}`;
-  if (item?.url) return item.url;
+  if (item?.url) {
+    const response = await fetch(item.url);
+    if (!response.ok) throw new Error(`Failed to download generated image: HTTP ${response.status}`);
+    const arrayBuffer = await response.arrayBuffer();
+    const base64 = Buffer.from(arrayBuffer).toString('base64');
+    return `data:image/png;base64,${base64}`;
+  }
   return null;
 }
-function openAiErrorMessage(text) {
+async function readJsonResponse(response) {
   try {
-    const payload = JSON.parse(text);
-    return payload?.error?.message || payload?.message || text?.slice(0, 400);
+    return await response.json();
   } catch {
-    return text?.slice(0, 400);
+    return null;
   }
+}
+function openAiErrorMessage(payload) {
+  const errorCode = payload?.error?.code;
+  const errorType = payload?.error?.type;
+  const errorMessage = payload?.error?.message || payload?.message || 'Unknown OpenAI API error';
+  if (errorCode === 'invalid_api_key') {
+    return 'OpenAI API key is invalid. Please check your key at https://platform.openai.com/api-keys';
+  }
+  if (errorCode === 'insufficient_quota') {
+    return 'OpenAI account has insufficient credits. Please add credits at https://platform.openai.com/account/billing';
+  }
+  if (errorCode === 'rate_limit_exceeded') {
+    return 'OpenAI rate limit exceeded. Please try again in a moment.';
+  }
+  if (errorType === 'image_generation_user_error') {
+    return 'OpenAI declined to generate this image. Try a different photo or adjust the input.';
+  }
+  if (errorCode === 'model_not_found') {
+    return 'The gpt-image-1 model requires verified organization access. Apply for access at https://platform.openai.com/settings/organization/general or set OPENAI_IMAGE_MODEL to an available image edit model.';
+  }
+  return errorMessage;
 }
 function clamp01(n)  { return Math.max(0, Math.min(1, Number(n) || 0)); }
 
 export const config = {
   api: { bodyParser: { sizeLimit: '12mb' } },
+  maxDuration: 60,
 };
